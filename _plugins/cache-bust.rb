@@ -1,51 +1,57 @@
-# based on https://distresssignal.org/busting-css-cache-with-jekyll-md5-hash
-# https://gist.github.com/BryanSchuetz/2ee8c115096d7dd98f294362f6a667db
+require 'digest/md5'
+
 module Jekyll
   module CacheBust
-    class CacheDigester
-      require 'digest/md5'
-      require 'pathname'
-
-      attr_accessor :file_name, :directory
-
-      def initialize(file_name:, directory: nil)
-        self.file_name = file_name
-        self.directory = directory
+    # Cache hashes for one render pass. Reset on each rebuild in serve mode.
+    def bust_file_cache(url)
+      site = @context.registers[:site]
+      local_path = url[url.index('assets/')..].split(/[?#]/, 2).first
+      digest = cache_digest(site, [:file, local_path]) do |hash|
+        hash.update(File.binread(File.join(site.source, local_path)))
       end
+      append_digest(url, digest)
+    end
 
-      def digest!
-        [file_name, '?', Digest::MD5.hexdigest(file_contents)].join
+    def bust_css_cache(url)
+      site = @context.registers[:site]
+      digest = cache_digest(site, :stylesheet) do |hash|
+        files = [File.join(site.source, 'assets/css/main.scss')]
+        files.concat(Dir.glob(File.join(site.source, '_sass/**/*')).select { |path| File.file?(path) })
+        files.sort.each do |path|
+          hash.update(path.delete_prefix(site.source))
+          hash.update(File.binread(path))
+        end
+        # main.scss interpolates this setting through Liquid.
+        hash.update(site.config['max_width'].to_s)
       end
+      append_digest(url, digest)
+    end
 
-      private
+    private
 
-      def directory_files_content
-        target_path = File.join(directory, '**', '*')
-        Dir[target_path].map{|f| File.read(f) unless File.directory?(f) }.join
+    def cache_digest(site, key)
+      cache = site.instance_variable_get(:@cache_bust_digests)
+      unless cache
+        cache = {}
+        site.instance_variable_set(:@cache_bust_digests, cache)
       end
-
-      def file_content
-        local_file_name = file_name.slice((file_name.index('assets/')..-1))
-        File.read(local_file_name)
-      end
-
-      def file_contents
-        is_directory? ? file_content : directory_files_content
-      end
-
-      def is_directory?
-        directory.nil?
+      cache[key] ||= begin
+        hash = Digest::MD5.new
+        yield hash
+        hash.hexdigest
       end
     end
 
-    def bust_file_cache(file_name)
-      CacheDigester.new(file_name: file_name, directory: nil).digest!
-    end
-
-    def bust_css_cache(file_name)
-      CacheDigester.new(file_name: file_name, directory: 'assets/_sass').digest!
+    def append_digest(url, digest)
+      path, fragment = url.split('#', 2)
+      separator = path.include?('?') ? '&' : '?'
+      "#{path}#{separator}#{digest}#{fragment ? "##{fragment}" : ''}"
     end
   end
+end
+
+Jekyll::Hooks.register :site, :pre_render do |site, _payload|
+  site.instance_variable_set(:@cache_bust_digests, {})
 end
 
 Liquid::Template.register_filter(Jekyll::CacheBust)

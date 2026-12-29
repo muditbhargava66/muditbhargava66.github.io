@@ -30,13 +30,22 @@
     const searchResults = document.getElementById('search-results');
     const searchToggle = document.getElementById('search-toggle');
 
-    // Search data - will be populated with site content
-    let searchData = [];
+    // Basic index remains available until the full index loads.
+    let searchData = [
+      { title: 'Home', url: '{{ "/" | relative_url }}', type: 'page' },
+      { title: 'Publications', url: '{{ "/publications/" | relative_url }}', type: 'page' },
+      { title: 'Projects', url: '{{ "/projects/" | relative_url }}', type: 'page' },
+      { title: 'Blog', url: '{{ "/blog/" | relative_url }}', type: 'page' },
+      { title: 'CV', url: '{{ "/cv/" | relative_url }}', type: 'page' },
+      { title: 'Repositories', url: '{{ "/repositories/" | relative_url }}', type: 'page' },
+      { title: 'Teaching', url: '{{ "/teaching/" | relative_url }}', type: 'page' },
+    ];
 
     // Open modal
     function openSearchModal() {
       searchModal.style.display = 'flex';
       searchInput.value = '';
+      performSearch('');
       searchInput.focus();
       document.body.style.overflow = 'hidden';
     }
@@ -69,25 +78,17 @@
       searchToggle.addEventListener('click', openSearchModal);
     }
 
-    // Load search data from site
+    // Keep the basic index when the full index cannot be loaded.
     async function loadSearchData() {
       try {
-        // Try to load search index if available
         const response = await fetch('{{ "/assets/js/search-data.json" | relative_url }}');
-        if (response.ok) {
-          searchData = await response.json();
-        }
+        if (!response.ok) return;
+        const data = await response.json();
+        if (!Array.isArray(data)) return;
+        searchData = data;
+        if (searchInput.value) performSearch(searchInput.value);
       } catch (e) {
-        // Search data not available, use basic search
-        searchData = [
-          { title: 'Home', url: '{{ "/" | relative_url }}', type: 'page' },
-          { title: 'Publications', url: '{{ "/publications/" | relative_url }}', type: 'page' },
-          { title: 'Projects', url: '{{ "/projects/" | relative_url }}', type: 'page' },
-          { title: 'Blog', url: '{{ "/blog/" | relative_url }}', type: 'page' },
-          { title: 'CV', url: '{{ "/cv/" | relative_url }}', type: 'page' },
-          { title: 'Repositories', url: '{{ "/repositories/" | relative_url }}', type: 'page' },
-          { title: 'Teaching', url: '{{ "/teaching/" | relative_url }}', type: 'page' },
-        ];
+        // The basic index remains available.
       }
     }
 

@@ -2,12 +2,12 @@
 # Only the main Sass file needs front matter (the dashes are enough)
 ---
 @charset "utf-8";
+@use "variables" as *;
 
 // Dimensions
 $max-content-width: {{ site.max_width }};
 
 @import
-  "variables",
   "themes",
   "layout",
   "base",
