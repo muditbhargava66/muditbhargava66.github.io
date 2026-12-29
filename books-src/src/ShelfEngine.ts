@@ -1,7 +1,6 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
-import { OBJLoader } from "three/addons/loaders/OBJLoader.js";
 import type { CatalogBook } from "./catalog";
 import {
   bookFootprintsOverlap,
@@ -17,9 +16,11 @@ import {
   type MotionLayout,
 } from "./book-motion";
 import { createBackCover, createFrontCover, createSpineCover, createTitleDecal } from "./cover-art";
-import { STRIPE_ASSET_ROOT, stripeAssetUrl, type StripeBookAsset } from "./stripe-assets";
-import { addStripeFoilBlend, stripeFoilSettings } from "./stripe-foil";
 import { siteConfig } from "./site-config";
+import { FrameLoop } from "./frame-loop";
+import { setupShelfScene } from "./shelf-scene";
+import { ShelfInput } from "./shelf-input";
+import { canvasTexture as toTexture, createLivingMaterial } from "./shelf-materials";
 
 export type ShelfMode = "browse" | "focusing" | "inspect" | "returning";
 
@@ -30,7 +31,7 @@ type ShelfCallbacks = {
   onReady: () => void;
 };
 
-type RuntimeBook = {
+export type RuntimeBook = {
   data: CatalogBook;
   index: number;
   slot: THREE.Group;
@@ -75,11 +76,6 @@ const inspectionIdlePitch = THREE.MathUtils.degToRad(0.28);
 const inspectionIdleYaw = THREE.MathUtils.degToRad(0.48);
 const inspectionIdleRoll = THREE.MathUtils.degToRad(0.22);
 
-// Downloaded Stripe OBJ basis: X = thickness, Y = up/height, Z = width,
-// and the front cover is on +X. Rotating -90° maps that cover to world +Z,
-// toward the browse camera.
-const stripeBookCoverFacingRotationY = -Math.PI / 2;
-
 function damp(current: number, target: number, lambda: number, delta: number) {
   return THREE.MathUtils.damp(current, target, lambda, delta);
 }
@@ -87,49 +83,6 @@ function damp(current: number, target: number, lambda: number, delta: number) {
 function easeOutCubic(value: number) {
   const t = 1 - clamp(value, 0, 1);
   return 1 - t * t * t;
-}
-
-function toTexture(canvas: HTMLCanvasElement, renderer: THREE.WebGLRenderer, anisotropy = 8) {
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = Math.min(anisotropy, renderer.capabilities.getMaxAnisotropy());
-  texture.generateMipmaps = true;
-  texture.minFilter = THREE.LinearMipmapLinearFilter;
-  return texture;
-}
-
-function createLivingMaterial(color: string) {
-  return new THREE.ShaderMaterial({
-    transparent: true,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending,
-    uniforms: {
-      uTime: { value: 0 },
-      uStrength: { value: 0 },
-      uColor: { value: new THREE.Color(color) },
-    },
-    vertexShader: `
-      varying vec2 vUv;
-      void main() {
-        vUv = uv;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-      }
-    `,
-    fragmentShader: `
-      varying vec2 vUv;
-      uniform float uTime;
-      uniform float uStrength;
-      uniform vec3 uColor;
-
-      void main() {
-        float diagonal = fract(vUv.x * 0.72 + vUv.y * 0.31 + uTime * 0.045);
-        float sheen = smoothstep(0.44, 0.5, diagonal) * (1.0 - smoothstep(0.5, 0.57, diagonal));
-        float edge = smoothstep(0.0, 0.18, vUv.x) * smoothstep(1.0, 0.82, vUv.x);
-        float alpha = sheen * edge * uStrength * 0.32;
-        gl_FragColor = vec4(uColor, alpha);
-      }
-    `,
-  });
 }
 
 export class ShelfEngine {
@@ -146,7 +99,8 @@ export class ShelfEngine {
   private pickTargets: THREE.Object3D[] = [];
   private raycaster = new THREE.Raycaster();
   private pointer = new THREE.Vector2(10, 10);
-  private animationFrame = 0;
+  private frameLoop: FrameLoop;
+  private motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
   private resizeObserver: ResizeObserver;
   private mode: ShelfMode = "browse";
   private selectedIndex: number | null = null;
@@ -159,23 +113,15 @@ export class ShelfEngine {
   private motionLayout: MotionLayout = createMotionLayout([]);
   private collisionRejects = 0;
   private lastCollisionPair: [string, string] | null = null;
+  private diagnosticsEnabled = new URLSearchParams(window.location.search).get("shelfDiagnostics") === "1";
+  private lastDiagnosticsAt = 0;
   private scrollIndex = 0;
   private targetScrollIndex = 0;
   private focusProgress = 0;
   private lastInputTime = 0;
-  private pointerDown = false;
-  private pointerId: number | null = null;
-  private pointerStartX = 0;
-  private pointerLastX = 0;
-  private pointerLastY = 0;
-  private pointerTravel = 0;
+  private input: ShelfInput;
   private reducedMotion = false;
-  private assetCount = 0;
-  private assetFailures = 0;
-  private stripeTextureCache = new Map<string, Promise<THREE.Texture | null>>();
-  private stripeTextures = new Set<THREE.Texture>();
-  private stripeGeometry: THREE.BufferGeometry | null = null;
-  private stripeGeometrySize = new THREE.Vector3();
+  private archive: import("./stripe-archive").StripeArchive | null = null;
   private focusCameraPosition = new THREE.Vector3();
   private focusCameraTarget = new THREE.Vector3();
   private responsiveBrowseCamera = browseCamera.clone();
@@ -195,14 +141,13 @@ export class ShelfEngine {
   private dGen = 6;
   private wallLabels: THREE.MeshBasicMaterial[] = [];
   private lastTimestamp = 0;
-  private lastDiagnosticsAt = 0;
   private isDisposed = false;
 
   constructor(canvas: HTMLCanvasElement, books: CatalogBook[], callbacks: ShelfCallbacks) {
     this.canvas = canvas;
     this.booksData = books;
     this.callbacks = callbacks;
-    this.reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    this.reducedMotion = this.motionPreference.matches;
 
     this.renderer = new THREE.WebGLRenderer({
       canvas,
@@ -230,18 +175,21 @@ export class ShelfEngine {
     this.controls.maxDistance = 7.2;
     this.controls.minPolarAngle = Math.PI * 0.22;
     this.controls.maxPolarAngle = Math.PI * 0.78;
+    this.frameLoop = new FrameLoop(this.renderFrame, () => this.reducedMotion, canvas);
+    this.motionPreference.addEventListener("change", this.handleMotionPreference);
+    this.controls.addEventListener("change", this.frameLoop.invalidate);
 
     this.resizeObserver = new ResizeObserver(this.handleResize);
-    this.setupScene();
+    setupShelfScene(this.scene, this.shelfGroup, this.shelfFurniture);
     this.createBooks();
-    this.bindEvents();
+    this.input = this.createInput();
     this.resizeObserver.observe(canvas);
     this.handleResize();
     this.callbacks.onReady();
     this.callbacks.onStatus(`${this.booksData.length} volumes ready`);
-    this.animate();
+    this.frameLoop.invalidate();
     if (siteConfig.enableOptionalStripeArchive) {
-      void this.loadStripeAssets();
+      void this.startArchive();
     }
 
     (
@@ -259,63 +207,6 @@ export class ShelfEngine {
       browse: (index) => this.browseTo(index),
       returnToShelf: () => this.returnToShelf(),
     };
-  }
-
-  private setupScene() {
-    this.scene.background = new THREE.Color("#eee8db");
-    this.scene.fog = new THREE.Fog("#eee8db", 14, 32);
-
-    const hemisphere = new THREE.HemisphereLight("#fff8ea", "#6e5848", 2.4);
-    this.scene.add(hemisphere);
-
-    const key = new THREE.DirectionalLight("#fff6e7", 4.6);
-    key.position.set(-4.2, 7.4, 5.5);
-    key.castShadow = true;
-    key.shadow.mapSize.set(window.innerWidth < 700 ? 1024 : 2048, window.innerWidth < 700 ? 1024 : 2048);
-    key.shadow.camera.left = -10;
-    key.shadow.camera.right = 10;
-    key.shadow.camera.top = 8;
-    key.shadow.camera.bottom = -4;
-    key.shadow.camera.near = 0.5;
-    key.shadow.camera.far = 22;
-    key.shadow.bias = -0.0005;
-    this.scene.add(key);
-
-    const rim = new THREE.DirectionalLight("#c8d5e5", 2.1);
-    rim.position.set(5, 3, -4);
-    this.scene.add(rim);
-
-    const warmBounce = new THREE.PointLight("#d79b72", 1.2, 10, 2);
-    warmBounce.position.set(-3, 0.4, 3.2);
-    this.scene.add(warmBounce);
-
-    const wall = new THREE.Mesh(
-      new THREE.PlaneGeometry(34, 18),
-      new THREE.MeshStandardMaterial({
-        color: "#eee8db",
-        roughness: 1,
-        metalness: 0,
-      })
-    );
-    wall.position.set(0, 5, -3.2);
-    wall.receiveShadow = true;
-    this.scene.add(wall);
-
-    const ground = new THREE.Mesh(
-      new THREE.PlaneGeometry(36, 18),
-      new THREE.MeshStandardMaterial({
-        color: "#e7dfd0",
-        roughness: 0.94,
-        metalness: 0,
-      })
-    );
-    ground.rotation.x = -Math.PI / 2;
-    ground.position.y = -1.6;
-    ground.receiveShadow = true;
-    this.scene.add(ground);
-
-    this.scene.add(this.shelfGroup);
-    this.shelfGroup.add(this.shelfFurniture);
   }
 
   private createBooks() {
@@ -635,127 +526,44 @@ export class ShelfEngine {
     };
   }
 
-  private bindEvents() {
-    this.canvas.addEventListener("wheel", this.handleWheel, { passive: false });
-    this.canvas.addEventListener("pointerdown", this.handlePointerDown);
-    this.canvas.addEventListener("pointermove", this.handlePointerMove);
-    this.canvas.addEventListener("pointerup", this.handlePointerUp);
-    this.canvas.addEventListener("pointercancel", this.handlePointerCancel);
-    this.canvas.addEventListener("pointerleave", this.handlePointerLeave);
-    this.canvas.addEventListener("keydown", this.handleKeyDown);
-    window.addEventListener("blur", this.handleWindowBlur);
+  private createInput() {
+    return new ShelfInput(this.canvas, {
+      mode: () => this.mode,
+      count: () => this.runtimeBooks.length,
+      activeIndex: () => this.activeIndex,
+      invalidate: this.frameLoop.invalidate,
+      wheel: (x, y) => {
+        this.pendingFocusIndex = null;
+        if (Math.abs(x) > Math.abs(y)) {
+          this.targetScrollIndex = clamp(this.targetScrollIndex + x * 0.0024, 0, this.runtimeBooks.length - 1);
+        } else {
+          this.targetVPan = clamp(this.targetVPan + y * 0.00075, 0, 1);
+        }
+        this.lastInputTime = performance.now();
+      },
+      drag: (x, y) => {
+        this.pendingFocusIndex = null;
+        this.targetScrollIndex = clamp(this.targetScrollIndex - x / Math.max(105, this.canvas.clientWidth * 0.11), 0, this.runtimeBooks.length - 1);
+        this.targetVPan = clamp(this.targetVPan - y * (1.6 / Math.max(1, this.canvas.clientHeight)), 0, 1);
+        this.lastInputTime = performance.now();
+      },
+      pointer: (event) => this.updatePointer(event),
+      hover: () => this.updateHover(),
+      clearHover: () =>
+        this.runtimeBooks.forEach((book) => {
+          book.targetHover = 0;
+        }),
+      click: () => {
+        const hit = this.raycastBook();
+        if (hit !== null) this.focusBook(hit);
+      },
+      browseBy: (direction) => this.browseBy(direction),
+      browseTo: (index) => this.browseTo(index),
+      focus: (index) => this.focusBook(index),
+      returnToShelf: () => this.returnToShelf(),
+      resetFocus: () => this.resetFocusView(),
+    });
   }
-
-  private handleWheel = (event: WheelEvent) => {
-    if (this.mode !== "browse") return;
-    event.preventDefault();
-    this.pendingFocusIndex = null;
-    if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
-      this.targetScrollIndex = clamp(this.targetScrollIndex + event.deltaX * 0.0024, 0, this.runtimeBooks.length - 1);
-    } else {
-      this.targetVPan = clamp(this.targetVPan + event.deltaY * 0.00075, 0, 1);
-    }
-    this.lastInputTime = performance.now();
-  };
-
-  private handlePointerDown = (event: PointerEvent) => {
-    if (this.mode !== "browse") return;
-    this.pointerDown = true;
-    this.pointerId = event.pointerId;
-    this.pointerStartX = event.clientX;
-    this.pointerLastX = event.clientX;
-    this.pointerLastY = event.clientY;
-    this.pointerTravel = 0;
-    this.canvas.setPointerCapture(event.pointerId);
-  };
-
-  private handlePointerMove = (event: PointerEvent) => {
-    this.updatePointer(event);
-    if (this.mode !== "browse") return;
-
-    if (this.pointerDown && event.pointerId === this.pointerId) {
-      this.pendingFocusIndex = null;
-      const delta = event.clientX - this.pointerLastX;
-      this.pointerLastX = event.clientX;
-      const deltaY = event.clientY - this.pointerLastY;
-      this.pointerLastY = event.clientY;
-      this.pointerTravel += Math.abs(delta) + Math.abs(deltaY);
-      this.targetScrollIndex = clamp(this.targetScrollIndex - delta / Math.max(105, this.canvas.clientWidth * 0.11), 0, this.runtimeBooks.length - 1);
-      this.targetVPan = clamp(this.targetVPan - deltaY * (1.6 / Math.max(1, this.canvas.clientHeight)), 0, 1);
-      this.lastInputTime = performance.now();
-      this.canvas.classList.add("is-dragging");
-      return;
-    }
-
-    this.updateHover();
-  };
-
-  private handlePointerUp = (event: PointerEvent) => {
-    if (event.pointerId !== this.pointerId) return;
-    const wasClick = this.pointerTravel < 7 && Math.abs(event.clientX - this.pointerStartX) < 7;
-    this.pointerDown = false;
-    this.pointerId = null;
-    this.canvas.classList.remove("is-dragging");
-    if (this.canvas.hasPointerCapture(event.pointerId)) {
-      this.canvas.releasePointerCapture(event.pointerId);
-    }
-    if (this.mode === "browse" && wasClick) {
-      this.updatePointer(event);
-      const hit = this.raycastBook();
-      if (hit !== null) this.focusBook(hit);
-    }
-  };
-
-  private handlePointerCancel = (event: PointerEvent) => {
-    if (event.pointerId !== this.pointerId) return;
-    this.pointerDown = false;
-    this.pointerId = null;
-    this.canvas.classList.remove("is-dragging");
-  };
-
-  private handlePointerLeave = () => {
-    if (!this.pointerDown) {
-      this.runtimeBooks.forEach((book) => {
-        book.targetHover = 0;
-      });
-      this.canvas.style.cursor = "grab";
-    }
-  };
-
-  private handleWindowBlur = () => {
-    this.pointerDown = false;
-    this.pointerId = null;
-    this.canvas.classList.remove("is-dragging");
-  };
-
-  private handleKeyDown = (event: KeyboardEvent) => {
-    if (event.key === "Escape") {
-      this.returnToShelf();
-      return;
-    }
-    if ((event.key === "r" || event.key === "R") && this.mode === "inspect") {
-      this.resetFocusView();
-      return;
-    }
-    if (this.mode !== "browse") return;
-
-    if (event.key === "ArrowRight") {
-      event.preventDefault();
-      this.browseBy(1);
-    } else if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      this.browseBy(-1);
-    } else if (event.key === "Home") {
-      event.preventDefault();
-      this.browseTo(0);
-    } else if (event.key === "End") {
-      event.preventDefault();
-      this.browseTo(this.runtimeBooks.length - 1);
-    } else if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      this.focusBook(this.activeIndex);
-    }
-  };
 
   private updatePointer(event: PointerEvent) {
     const rect = this.canvas.getBoundingClientRect();
@@ -798,11 +606,18 @@ export class ShelfEngine {
 
   private collisionFor(book: RuntimeBook, pose: BookPose) {
     const proposed = this.footprintFor(book, pose);
+    // A circle around each footprint gives a cheap conservative X bound.
+    // Only nearby books need the more expensive separating-axis calculation.
+    const proposedRadius = Math.hypot(proposed.width, proposed.thickness) * proposed.scale * 0.5;
     return (
       this.runtimeBooks.find(
         (other) =>
           other !== book &&
           other.shelfY === book.shelfY &&
+          Math.abs(proposed.x - (other.x + other.pose.x)) <=
+            proposedRadius +
+              Math.hypot(other.width, other.data.thickness) * other.pose.scale * 0.5 +
+              this.motionLayout.collisionMargin * Math.SQRT2 &&
           bookFootprintsOverlap(proposed, this.footprintFor(other), this.motionLayout.collisionMargin)
       ) ?? null
     );
@@ -900,10 +715,8 @@ export class ShelfEngine {
     }
   }
 
-  private animate = () => {
+  private renderFrame = (timestamp: number) => {
     if (this.isDisposed) return;
-    this.animationFrame = requestAnimationFrame(this.animate);
-    const timestamp = performance.now();
     const elapsed = timestamp / 1000;
     const delta = clamp((timestamp - this.lastTimestamp) / 1000 || 1 / 60, 0, 0.05);
     this.lastTimestamp = timestamp;
@@ -913,7 +726,18 @@ export class ShelfEngine {
 
     if (this.controls.enabled) this.controls.update();
     this.renderer.render(this.scene, this.camera);
-    if (timestamp - this.lastDiagnosticsAt > 500) {
+    // Continue full rate rendering while an interaction is settling, including
+    // long sequences of book transitions after a large scroll.
+    if (
+      this.mode === "focusing" ||
+      this.mode === "returning" ||
+      this.browseMotionPhase !== "idle" ||
+      Math.abs(this.scrollIndex - this.targetScrollIndex) > 0.001 ||
+      Math.abs(this.vPan - this.targetVPan) > 0.001 ||
+      this.pendingFocusIndex !== null
+    )
+      this.frameLoop.invalidate();
+    if (this.diagnosticsEnabled && timestamp - this.lastDiagnosticsAt > 500) {
       const diagnostics = this.getDiagnostics();
       this.canvas.dataset.drawCalls = String(diagnostics.drawCalls);
       this.canvas.dataset.triangles = String(diagnostics.triangles);
@@ -930,7 +754,7 @@ export class ShelfEngine {
 
   private updateState(delta: number, timestamp: number) {
     if (this.mode === "browse") {
-      if (!this.pointerDown && timestamp - this.lastInputTime > 150) {
+      if (!this.input.isDragging && timestamp - this.lastInputTime > 150) {
         this.targetScrollIndex = damp(this.targetScrollIndex, Math.round(this.targetScrollIndex), this.reducedMotion ? 18 : 8.5, delta);
       }
       this.scrollIndex = damp(this.scrollIndex, this.targetScrollIndex, this.reducedMotion ? 20 : 10, delta);
@@ -1119,63 +943,23 @@ export class ShelfEngine {
       this.runtimeBooks[this.selectedIndex].content.getWorldPosition(worldPosition);
       this.frameFocusedBook(worldPosition);
     }
+    this.frameLoop.invalidate();
   };
 
-  private async loadStripeAssets() {
+  private handleMotionPreference = (event: MediaQueryListEvent) => {
+    this.reducedMotion = event.matches;
+    this.frameLoop.invalidate();
+  };
+
+  private async startArchive() {
     try {
-      this.callbacks.onStatus("Finishing the shelf");
-      const [booksResponse, objResponse] = await Promise.all([
-        fetch(`${STRIPE_ASSET_ROOT}/books.json`),
-        fetch(`${STRIPE_ASSET_ROOT}/mesh/stripe-press-book.obj`),
-      ]);
-      if (!booksResponse.ok || !objResponse.ok) {
-        throw new Error("Stripe Press asset archive unavailable");
-      }
-      const bookAssets = (await booksResponse.json()) as StripeBookAsset[];
-      const parsed = new OBJLoader().parse(await objResponse.text());
-      const sourceMesh = parsed.children.find((child): child is THREE.Mesh => child instanceof THREE.Mesh);
-      if (!sourceMesh) throw new Error("Shared book mesh unavailable");
-
-      // Normalize the imported asset once. Every edition then shares a centered
-      // canonical mesh while presentation rotation remains on its wrapper.
-      const geometry = sourceMesh.geometry.clone();
-      geometry.computeBoundingBox();
-      if (!geometry.boundingBox) throw new Error("Shared book bounds unavailable");
-      geometry.boundingBox.getSize(this.stripeGeometrySize);
-      if (this.stripeGeometrySize.x <= 0 || this.stripeGeometrySize.y <= 0 || this.stripeGeometrySize.z <= 0) {
-        throw new Error("Shared book bounds are invalid");
-      }
-      const geometryCenter = geometry.boundingBox.getCenter(new THREE.Vector3());
-      geometry.translate(-geometryCenter.x, -geometryCenter.y, -geometryCenter.z);
-      geometry.computeBoundingBox();
-      this.stripeGeometry = geometry;
-      await Promise.allSettled(bookAssets.map((bookAsset) => this.loadStripeBook(bookAsset)));
-      this.callbacks.onStatus(`${this.booksData.length} volumes ready`);
+      const { StripeArchive } = await import("./stripe-archive");
+      if (this.isDisposed) return;
+      this.archive = new StripeArchive(this.runtimeBooks, this.renderer, this.frameLoop.invalidate, this.callbacks.onStatus);
+      await this.archive.load();
     } catch {
-      this.callbacks.onStatus(`${this.booksData.length} volumes ready`);
+      if (!this.isDisposed) this.callbacks.onStatus(`${this.booksData.length} volumes ready`);
     }
-  }
-
-  private textureFor(reference: { local_file: string | null } | undefined, color = false) {
-    if (!reference?.local_file) {
-      return Promise.resolve<THREE.Texture | null>(null);
-    }
-    const key = reference.local_file;
-    const cached = this.stripeTextureCache.get(key);
-    if (cached) return cached;
-
-    const promise = new THREE.TextureLoader()
-      .loadAsync(stripeAssetUrl(key))
-      .then((texture) => {
-        texture.name = key;
-        texture.colorSpace = color ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-        texture.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
-        this.stripeTextures.add(texture);
-        return texture;
-      })
-      .catch(() => null);
-    this.stripeTextureCache.set(key, promise);
-    return promise;
   }
 
   private async loadCustomCover(runtime: RuntimeBook, coverImage: string) {
@@ -1194,6 +978,7 @@ export class ShelfEngine {
       const proceduralTexture = material.map;
       material.map = texture;
       material.needsUpdate = true;
+      this.frameLoop.invalidate();
       runtime.textures.push(texture);
 
       if (proceduralTexture) {
@@ -1207,82 +992,6 @@ export class ShelfEngine {
     }
   }
 
-  private async loadStripeBook(bookAsset: StripeBookAsset) {
-    const runtime = this.runtimeBooks.find((book) => book.data.id === bookAsset.slug);
-    if (!runtime || !this.stripeGeometry) return;
-
-    try {
-      const [diffuse, bump, foil] = await Promise.all([
-        this.textureFor(bookAsset.textures.diffuseMapCustom, true),
-        this.textureFor(bookAsset.textures.bumpMapCustom ?? bookAsset.textures.bumpMapBase),
-        this.textureFor(bookAsset.textures.foilMap),
-      ]);
-      if (!diffuse || this.isDisposed) {
-        throw new Error(`Missing cover texture for ${bookAsset.slug}`);
-      }
-
-      const foilSettings = stripeFoilSettings(bookAsset.material);
-      const material = new THREE.MeshPhysicalMaterial({
-        name: `stripePressMaterial:${bookAsset.slug}`,
-        map: diffuse,
-        bumpMap: bump,
-        bumpScale: Number(bookAsset.material.bumpScaleCustom ?? 0.035),
-        metalnessMap: foil,
-        metalness: foil ? 0.22 : 0.04,
-        roughness: 0.68,
-        clearcoat: 0.12,
-        clearcoatRoughness: 0.55,
-      });
-      if (foil && foilSettings.enabled) {
-        material.onBeforeCompile = (shader) => {
-          shader.uniforms.stripeFoilMap = { value: foil };
-          shader.uniforms.stripeFoilOpacity = {
-            value: foilSettings.opacity,
-          };
-          shader.uniforms.stripeFoilDetail = {
-            value: foilSettings.detail,
-          };
-          shader.fragmentShader = addStripeFoilBlend(shader.fragmentShader);
-        };
-        material.customProgramCacheKey = () => "stripe-colored-foil-v1";
-        material.userData.stripeFoil = {
-          opacity: foilSettings.opacity,
-          detail: foilSettings.detail,
-        };
-      }
-      const mesh = new THREE.Mesh(this.stripeGeometry, material);
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      const root = new THREE.Group();
-      root.name = `stripePressEdition:${bookAsset.slug}`;
-      root.add(mesh);
-      root.rotation.y = stripeBookCoverFacingRotationY;
-
-      const targetWidth = 1.31 + ((runtime.index % 5) - 2) * 0.018;
-      root.scale.set(
-        runtime.data.thickness / this.stripeGeometrySize.x,
-        runtime.data.height / this.stripeGeometrySize.y,
-        targetWidth / this.stripeGeometrySize.z
-      );
-      root.updateMatrixWorld(true);
-      root.userData.displaySize = {
-        width: targetWidth,
-        height: runtime.data.height,
-        thickness: runtime.data.thickness,
-      };
-      root.userData.coverFacing = "+Z";
-
-      runtime.assetHolder.add(root);
-      runtime.physical.visible = false;
-      runtime.titleDecal.visible = false;
-      runtime.textures.forEach((texture) => texture.dispose());
-      runtime.textures.length = 0;
-      this.assetCount += 1;
-    } catch {
-      this.assetFailures += 1;
-    }
-  }
-
   browseBy(direction: number) {
     if (this.mode !== "browse") return;
     this.browseTo(Math.round(this.targetScrollIndex) + direction);
@@ -1290,6 +999,7 @@ export class ShelfEngine {
 
   browseTo(index: number) {
     if (this.mode !== "browse") return;
+    this.frameLoop.invalidate();
     const next = clamp(Math.round(index), 0, this.runtimeBooks.length - 1);
     this.pendingFocusIndex = null;
     this.targetScrollIndex = next;
@@ -1298,6 +1008,7 @@ export class ShelfEngine {
 
   focusBook(index = this.activeIndex) {
     if (this.mode !== "browse") return;
+    this.frameLoop.invalidate();
     const next = clamp(Math.round(index), 0, this.runtimeBooks.length - 1);
     this.targetScrollIndex = next;
     this.scrollIndex = next;
@@ -1311,6 +1022,7 @@ export class ShelfEngine {
   }
 
   returnToShelf() {
+    this.frameLoop.invalidate();
     if (this.mode === "browse" && this.pendingFocusIndex !== null) {
       this.pendingFocusIndex = null;
       this.callbacks.onStatus("Opening cancelled");
@@ -1325,6 +1037,7 @@ export class ShelfEngine {
 
   resetFocusView() {
     if (this.mode !== "inspect" || this.selectedIndex === null) return;
+    this.frameLoop.invalidate();
     const selected = this.runtimeBooks[this.selectedIndex];
     const worldPosition = new THREE.Vector3();
     selected.content.getWorldPosition(worldPosition);
@@ -1357,8 +1070,8 @@ export class ShelfEngine {
       activeIndex: this.activeIndex,
       selectedIndex: this.selectedIndex,
       books: this.runtimeBooks.length,
-      stripeAssetsLoaded: this.assetCount,
-      stripeAssetFailures: this.assetFailures,
+      stripeAssetsLoaded: this.archive?.loaded ?? 0,
+      stripeAssetFailures: this.archive?.failures ?? 0,
       drawCalls: info.render.calls,
       triangles: info.render.triangles,
       geometries: info.memory.geometries,
@@ -1381,17 +1094,12 @@ export class ShelfEngine {
 
   dispose() {
     this.isDisposed = true;
-    cancelAnimationFrame(this.animationFrame);
+    this.frameLoop.dispose();
+    this.motionPreference.removeEventListener("change", this.handleMotionPreference);
     this.resizeObserver.disconnect();
+    this.controls.removeEventListener("change", this.frameLoop.invalidate);
     this.controls.dispose();
-    this.canvas.removeEventListener("wheel", this.handleWheel);
-    this.canvas.removeEventListener("pointerdown", this.handlePointerDown);
-    this.canvas.removeEventListener("pointermove", this.handlePointerMove);
-    this.canvas.removeEventListener("pointerup", this.handlePointerUp);
-    this.canvas.removeEventListener("pointercancel", this.handlePointerCancel);
-    this.canvas.removeEventListener("pointerleave", this.handlePointerLeave);
-    this.canvas.removeEventListener("keydown", this.handleKeyDown);
-    window.removeEventListener("blur", this.handleWindowBlur);
+    this.input.dispose();
 
     this.scene.traverse((object) => {
       if (!(object instanceof THREE.Mesh)) return;
@@ -1402,11 +1110,8 @@ export class ShelfEngine {
     this.runtimeBooks.forEach((book) => {
       book.textures.forEach((texture) => texture.dispose());
     });
-    this.stripeTextures.forEach((texture) => texture.dispose());
-    this.stripeTextureCache.clear();
-    this.stripeTextures.clear();
-    this.stripeGeometry = null;
-    this.stripeGeometrySize.set(0, 0, 0);
+    this.archive?.dispose();
+    this.archive = null;
     this.renderer.dispose();
     delete (
       window as unknown as {

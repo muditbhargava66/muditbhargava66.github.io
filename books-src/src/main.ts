@@ -1,6 +1,6 @@
 import "./globals.css";
 import { catalog } from "./catalog";
-import { ShelfEngine, type ShelfMode } from "./ShelfEngine";
+import type { ShelfEngine, ShelfMode } from "./ShelfEngine";
 
 document.addEventListener("DOMContentLoaded", async () => {
   const canvas = document.getElementById("shelf-canvas") as HTMLCanvasElement;
@@ -106,6 +106,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   let engine: ShelfEngine | null = null;
   try {
+    const { ShelfEngine } = await import("./ShelfEngine");
     engine = new ShelfEngine(canvas, catalog, {
       onActiveIndex: (index) => {
         activeIndex = index;
@@ -126,7 +127,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   } catch (error) {
     console.error("Shelf failed to start:", error);
-    showFallback("This browser could not start WebGL, so the three-dimensional shelf is unavailable. The full catalogue is listed below.");
+    showFallback("The three-dimensional shelf could not start. The full catalogue is listed below.");
     return;
   }
 

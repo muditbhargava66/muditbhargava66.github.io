@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { catalog } from "../src/catalog.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(here, "../../books-app");
@@ -50,7 +51,11 @@ const check = (name, ok, detail = "") => {
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? ` — ${detail}` : ""}`);
 };
 
-const browser = await chromium.launch({ channel: "chrome", headless: true });
+const browser = await chromium.launch({
+  channel: process.env.PLAYWRIGHT_CHROMIUM_CHANNEL || undefined,
+  headless: true,
+  args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
+});
 
 async function openPage(viewport) {
   const page = await browser.newPage({ viewport });
@@ -61,7 +66,11 @@ async function openPage(viewport) {
   page.on("pageerror", (error) => consoleErrors.push(String(error)));
   await page.goto(base);
   await page.waitForFunction(() => window.__PRESS_LIBRARY__ !== undefined, null, { timeout: 20000 });
-  await page.waitForTimeout(2500);
+  await page.waitForFunction(() => document.getElementById("press-experience")?.dataset.shelfState === "ready");
+  await page.waitForFunction(() => {
+    const loading = document.getElementById("loading-screen");
+    return loading && getComputedStyle(loading).visibility === "hidden";
+  });
   return { page, consoleErrors };
 }
 
@@ -70,7 +79,7 @@ const diag = (page) => page.evaluate(() => window.__PRESS_LIBRARY__.diagnostics(
 {
   const { page, consoleErrors } = await openPage({ width: 1440, height: 900 });
   let d = await diag(page);
-  check("desktop: 19 books loaded", d.books === 19, `books=${d.books}`);
+  check("desktop: all books loaded", d.books === catalog.length, `books=${d.books}, expected=${catalog.length}`);
   check("desktop: starts in browse mode", d.mode === "browse", d.mode);
   check("desktop: no shelf collision at load", d.currentCollision === null && d.collisionRejects === 0, JSON.stringify(d.currentCollision));
   check("desktop: overview framing at load (vPan≈0.5)", Math.abs(d.vPan - 0.5) < 0.05, `vPan=${d.vPan.toFixed(2)}`);
@@ -83,41 +92,32 @@ const diag = (page) => page.evaluate(() => window.__PRESS_LIBRARY__.diagnostics(
       loadingHidden: loading ? getComputedStyle(loading).visibility === "hidden" : null,
     };
   });
-  check("desktop: status pill reports the loaded shelf", /19 volumes ready/.test(readyState.status ?? ""), String(readyState.status));
+  check("desktop: status pill reports the loaded shelf", readyState.status?.includes(`${catalog.length} volumes ready`), String(readyState.status));
   check("desktop: loading screen clears once ready", readyState.loadingHidden === true);
 
   await page.mouse.move(720, 450);
-  for (let i = 0; i < 10; i++) {
-    await page.mouse.wheel(0, 120);
-    await page.waitForTimeout(30);
-  }
-  await page.waitForTimeout(1200);
+  await page.mouse.wheel(0, 1400);
+  await page.waitForFunction(() => window.__PRESS_LIBRARY__.diagnostics().vPan > 0.9);
   d = await diag(page);
   check("desktop: wheel down pans to general shelf", d.vPan > 0.9, `vPan=${d.vPan.toFixed(2)}`);
 
-  for (let i = 0; i < 20; i++) {
-    await page.mouse.wheel(0, -120);
-    await page.waitForTimeout(30);
-  }
-  await page.waitForTimeout(1200);
+  await page.mouse.wheel(0, -2800);
+  await page.waitForFunction(() => window.__PRESS_LIBRARY__.diagnostics().vPan < 0.1);
   d = await diag(page);
   check("desktop: wheel up pans to tech shelf", d.vPan < 0.1, `vPan=${d.vPan.toFixed(2)}`);
 
-  for (let i = 0; i < 25; i++) {
-    await page.mouse.wheel(120, 0);
-    await page.waitForTimeout(20);
-  }
-  await page.waitForTimeout(1200);
+  await page.mouse.wheel(1200, 0);
+  await page.waitForFunction(() => window.__PRESS_LIBRARY__.diagnostics().activeIndex > 0);
   d = await diag(page);
   check("desktop: horizontal wheel browses shelf", d.activeIndex > 0, `activeIndex=${d.activeIndex}`);
 
   await page.evaluate(() => window.__PRESS_LIBRARY__.focus(1));
-  await page.waitForTimeout(1800);
+  await page.waitForFunction(() => window.__PRESS_LIBRARY__.diagnostics().mode === "inspect");
   d = await diag(page);
   check("desktop: focus enters inspect mode", d.mode === "inspect", d.mode);
 
   await page.evaluate(() => window.__PRESS_LIBRARY__.returnToShelf());
-  await page.waitForTimeout(1800);
+  await page.waitForFunction(() => window.__PRESS_LIBRARY__.diagnostics().mode === "browse");
   d = await diag(page);
   check(
     "desktop: return to browse without collisions",
@@ -148,7 +148,7 @@ const diag = (page) => page.evaluate(() => window.__PRESS_LIBRARY__.diagnostics(
     };
   });
   await page.goto(base);
-  await page.waitForTimeout(2500);
+  await page.waitForFunction(() => document.getElementById("press-experience")?.dataset.shelfState === "failed");
 
   const fallback = await page.evaluate(() => {
     const root = document.getElementById("press-experience");
@@ -171,7 +171,7 @@ const diag = (page) => page.evaluate(() => window.__PRESS_LIBRARY__.diagnostics(
 
   check("webgl-off: shelf reports the failed state", fallback.state === "failed", String(fallback.state));
   check("webgl-off: catalogue fallback is shown", fallback.panelVisible && fallback.canvasHidden && fallback.loadingHidden);
-  check("webgl-off: every volume is listed", fallback.items === 19, `items=${fallback.items}`);
+  check("webgl-off: every volume is listed", fallback.items === catalog.length, `items=${fallback.items}, expected=${catalog.length}`);
   check(
     "webgl-off: links are external and safe",
     Boolean(fallback.firstHref?.startsWith("http")) && fallback.firstRel === "noopener noreferrer",

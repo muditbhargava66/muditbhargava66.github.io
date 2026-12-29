@@ -1,0 +1,49 @@
+name: Verify Books app
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - "books-src/**"
+      - "books-app/**"
+      - ".github/workflows/books.yml"
+  pull_request:
+    paths:
+      - "books-src/**"
+      - "books-app/**"
+      - ".github/workflows/books.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: books-src/package-lock.json
+      - name: Install dependencies
+        working-directory: books-src
+        run: npm ci
+      - name: Build Books app
+        working-directory: books-src
+        run: npm run build
+      - name: Check committed build output
+        run: |
+          if [ -n "$(git status --porcelain -- books-app)" ]; then
+            git status --short -- books-app
+            git diff --stat -- books-app
+            echo 'Run npm run build in books-src and commit the updated books-app files.'
+            exit 1
+          fi
+      - name: Install Chromium
+        working-directory: books-src
+        run: npx playwright install --with-deps chromium
+      - name: Verify bookshelf in browser
+        working-directory: books-src
+        run: npm run verify
