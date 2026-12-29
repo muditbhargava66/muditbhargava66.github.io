@@ -7,6 +7,10 @@ on:
       - main
     paths:
       - "assets/**"
+      - "_plugins/**"
+      - "_sass/**"
+      - "test/**"
+      - "books-src/**"
       - "**.html"
       - "**.js"
       - "**.liquid"
@@ -15,6 +19,7 @@ on:
       - "Gemfile"
       - "Gemfile.lock"
       - "!.github/workflows/axe.yml"
+      - "!.github/workflows/books.yml"
       - "!.github/workflows/broken-links.yml"
       - "!.github/workflows/deploy-docker-tag.yml"
       - "!.github/workflows/deploy-image.yml"
@@ -33,6 +38,10 @@ on:
       - main
     paths:
       - "assets/**"
+      - "_plugins/**"
+      - "_sass/**"
+      - "test/**"
+      - "books-src/**"
       - "**.html"
       - "**.js"
       - "**.liquid"
@@ -41,6 +50,7 @@ on:
       - "Gemfile"
       - "Gemfile.lock"
       - "!.github/workflows/axe.yml"
+      - "!.github/workflows/books.yml"
       - "!.github/workflows/broken-links.yml"
       - "!.github/workflows/deploy-docker-tag.yml"
       - "!.github/workflows/deploy-image.yml"
@@ -70,6 +80,21 @@ jobs:
         with:
           ruby-version: "3.4"
           bundler-cache: true
+      - name: Set up Node for Books
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: books-src/package-lock.json
+      - name: Verify Jekyll cache filters
+        run: |
+          bundle exec ruby test/cache_bust_test.rb
+          bundle exec ruby test/related_posts_test.rb
+      - name: Build Books app
+        working-directory: books-src
+        run: |
+          npm ci
+          npm run build
       - name: Update _config.yml ⚙️
         uses: fjogeleit/yaml-update-action@main
         with:

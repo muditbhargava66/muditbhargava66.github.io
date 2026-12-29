@@ -2,6 +2,23 @@
 
 Thank you for considering contributing to al-folio!
 
+## Site development
+
+Use `bundle exec jekyll build` to build the site. Add `math: true` to the front matter of pages that need MathJax. Pages using pseudocode should set `pseudocode: true` instead.
+
+Run `bundle exec ruby test/cache_bust_test.rb` to check stylesheet and asset cache invalidation.
+Run `bundle exec ruby test/related_posts_test.rb` to check related post ranking. Related posts are ranked by shared tags and categories, with recency breaking ties. Enable `lsi` in `_config.yml` only if you also intend to restore Jekyll's semantic ranking in the related posts template.
+
+## Books app
+
+The source lives in `books-src`. From that directory, run `npm ci` and `npm run build`. Commit the generated `books-app` files along with source changes. The deployment workflow also builds the app from source.
+
+For browser verification, install Chromium with `npx playwright install chromium`, then run `npm run verify`. To use an installed Chrome instead, set `PLAYWRIGHT_CHROMIUM_CHANNEL=chrome` when running the command.
+
+After building, run `npm run profile` to sample idle WebGL draw calls with and without reduced motion. Results depend on the browser and graphics hardware.
+
+Open the app with `?shelfDiagnostics=1` to update the canvas data attributes with rendering and collision diagnostics. The browser checks also use `window.__PRESS_LIBRARY__` for state inspection.
+
 ## Pull Requests
 
 We welcome your pull requests (PRs).
